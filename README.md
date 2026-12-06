@@ -2,7 +2,7 @@
 
 A modular C++17 secure messaging application implementing a hybrid cryptographic architecture that combines **AES-256-GCM** for authenticated message encryption, **RSA-4096** for asymmetric key generation, and **RSA-OAEP (SHA-256)** for secure session-key exchange using **OpenSSL 4.1.1** (`EVP` APIs).
 
-Developed as the Week 8 Alternate Assessment for **Cryptography & Network Security**.
+Developed across **Week 8 (Core Implementation)**, **Week 9 (Cryptanalysis & Attack Simulations)**, and **Week 10 (Integration Testing, Replay Protection, and Edge-Case Validation)** for **Cryptography & Network Security**.
 
 ---
 
@@ -19,7 +19,7 @@ Developed as the Week 8 Alternate Assessment for **Cryptography & Network Securi
 9. [Installation Requirements](#installation-requirements)
 10. [Build Instructions](#build-instructions)
 11. [Execution Instructions](#execution-instructions)
-12. [Test Instructions](#test-instructions)
+12. [Test Instructions & Week 10 Validation](#test-instructions--week-10-validation)
 13. [Security Considerations](#security-considerations)
 14. [Team Information](#team-information)
 
@@ -149,20 +149,32 @@ A hybrid cryptographic architecture resolves these issues by encrypting data wit
 4. Reconstruct the 24-byte header as AAD and perform authenticated **AES-256-GCM** decryption.
 5. Verify the 128-bit GCM authentication tag before returning plaintext. Any mismatch rejects the message and returns an error.
 
-### Binary Package Format (`HCM1`)
+### Binary Package Format (`HCM1` v1 & v2)
 
-All multi-byte integer fields are stored in network byte order (big-endian):
+All multi-byte integer fields are stored in network byte order (big-endian). The entire header is passed to **AES-256-GCM** as **Additional Authenticated Data (AAD)** so header tampering fails tag verification.
+
+#### Version 2 Header (48 bytes — Default with Replay Protection)
 
 | Offset | Size | Field | Description |
 | :--- | :--- | :--- | :--- |
 | `0` | 4 bytes | Magic | ASCII `'H' 'C' 'M' '1'` |
-| `4` | 2 bytes | Version | `0x0001` |
+| `4` | 2 bytes | Version | `0x0002` (legacy `0x0001` 24-byte headers remain readable) |
 | `6` | 2 bytes | Suite ID | `0x0001` (RSA-4096-OAEP-SHA256 + AES-256-GCM) |
 | `8` | 4 bytes | `enc_key_len` | Byte length of RSA-OAEP encrypted AES key |
 | `12` | 4 bytes | `iv_len` | Byte length of GCM IV (`12`) |
 | `16` | 4 bytes | `tag_len` | Byte length of GCM authentication tag (`16`) |
 | `20` | 4 bytes | `ct_len` | Byte length of ciphertext |
-| `24` | Variable | Payload | `encrypted_aes_key || iv || tag || ciphertext` |
+| `24` | 8 bytes | `timestamp_ms` | UTC epoch timestamp in milliseconds (`uint64_t` BE) |
+| `32` | 16 bytes | `message_id` | Cryptographically random 128-bit unique message nonce (`RAND_bytes`) |
+| `48` | Variable | Payload | `encrypted_aes_key || iv || tag || ciphertext` |
+
+### Replay Protection Mechanism (Week 10)
+
+Week 9's `replay_attack.cpp` demonstrated that stateless AEAD verifies per-packet integrity but not freshness. Week 10 closes this gap via:
+
+- **Authenticated Replay Metadata:** `hybrid_encrypt_message()` generates a fresh 128-bit random `message_id` and UTC `timestamp_ms` inside the 48-byte v2 header, authenticated as AES-256-GCM AAD. Mutating `message_id` or `timestamp_ms` invalidates the GCM tag.
+- **Persistent Duplicate Tracking (`ReplayProtectionStore`):** `hybrid_decrypt_message_protected()` and `hybrid_decrypt_from_file_protected()` check incoming messages against seen entries (`v2:<message_id_hex>`, or `v1:<sha256_hex>` for legacy v1 packages) and optional TTL freshness bounds (`max_age_ms` / `max_future_skew_ms`).
+- **Post-Authentication Recording:** Replay markers are persisted to `output/replay_cache.db` (excluded from Git) **only after** RSA-OAEP and AES-256-GCM verification succeed, preventing unauthenticated garbage from poisoning the cache while rejecting exact duplicate replays across separate runs.
 
 ---
 
@@ -179,11 +191,22 @@ Hybrid-cryptographic-secure-messaging/
 │   ├── rsa_encryption.cpp   # RSA-OAEP (SHA-256 / MGF1-SHA-256) key wrapping
 │   └── messaging.cpp        # Hybrid workflow & HCM1 binary serialization
 ├── tests/
-│   └── test_crypto.cpp      # 12 automated cryptographic & tamper-resistance tests
+│   └── test_crypto.cpp      # 26 automated cryptographic, edge-case & integration tests
+├── attacks/
+│   ├── attacks.h            # Week 9/10 attack simulation declarations
+│   ├── attack_suite.cpp     # Integrated 5-attack evaluation runner
+│   ├── rsa_factorization.cpp
+│   ├── mitm_tamper_attack.cpp
+│   ├── gcm_nonce_reuse.cpp
+│   ├── rsa_malleability.cpp
+│   ├── replay_attack.cpp
+│   └── README.md
+├── docs/
+│   └── WEEK10_TEST_EXECUTION_LOG.md  # Reproducible Week 10 test execution report
 ├── keys/
 │   └── .gitkeep             # Directory for generated PEM keys (keys ignored by Git)
 ├── output/
-│   └── .gitkeep             # Directory for encrypted .hcm packages (ignored by Git)
+│   └── .gitkeep             # Directory for encrypted .hcm packages & replay cache (ignored)
 ├── build.ps1                # PowerShell build script using MSYS2 UCRT64 g++
 ├── CMakeLists.txt           # Optional CMake build configuration
 ├── README.md
@@ -211,16 +234,19 @@ From the repository root (`Hybrid-cryptographic-secure-messaging`), run the Powe
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-To build and immediately run the automated test suite:
+To build and immediately run **all** Week 10 test suites (26 cryptographic/edge-case/integration tests + 5 integrated attack simulations):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunTests
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunAll
 ```
+
+You can also run them individually using `-RunTests` or `-RunAttacks`.
 
 This produces:
 
 - `build\hybrid_messaging.exe` — Interactive secure messaging CLI
-- `build\test_crypto.exe` — Standalone automated test runner
+- `build\test_crypto.exe` — Standalone 26-case automated test runner
+- `build\attack_suite.exe` — Integrated 5-module cryptanalysis & mitigation suite
 
 ### Direct `g++.exe` Command (Alternative)
 
@@ -259,29 +285,43 @@ Menu options:
 
 ---
 
-## Test Instructions
+## Test Instructions & Week 10 Validation
 
-Run the standalone test executable:
+Run both suites together via the integrated PowerShell build/test script:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunAll
+```
+
+Or execute the compiled binaries directly:
 
 ```powershell
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 .\build\test_crypto.exe
+.\build\attack_suite.exe
 ```
 
-### Automated Test Coverage
+### Automated Test & Edge-Case Coverage (`TC-01` – `TC-26`)
 
-1. RSA-4096 key generation and PEM persistence
-2. AES-256-GCM encryption (256-bit key, unique 96-bit IV, 128-bit tag)
-3. AES-256-GCM authenticated decryption
-4. RSA-OAEP (SHA-256) session-key encryption
-5. RSA-OAEP (SHA-256) session-key recovery
-6. Complete hybrid encryption/decryption across file storage
-7. Reject incorrect RSA private key
-8. Reject modified ciphertext (GCM authentication failure)
-9. Reject modified authentication tag
-10. Encrypt and decrypt empty message
-11. Encrypt and decrypt longer message (64 KiB)
-12. Reject invalid and malformed encrypted packages
+- **Core Cryptography (`TC-01`–`TC-06`):** RSA-4096 keygen & PEM persistence, AES-256-GCM encryption/decryption, RSA-OAEP SHA-256 key wrap/recovery, hybrid file round-trip.
+- **Tampering & Key Rejection (`TC-07`–`TC-09`, `TC-18`–`TC-19`):** Wrong RSA private key, modified ciphertext, modified GCM tag, modified 96-bit IV, and modified RSA-OAEP session-key block.
+- **Message Sizes & Repeated Encryption (`TC-10`–`TC-11`, `TC-13`–`TC-14`, `TC-22`):** Empty (`0 B`), boundary sizes (`1, 15, 16, 17, 446, 447 B`), `64 KiB`, `1 MiB` payloads, and 10x repeated encryption/decryption uniqueness.
+- **Malformed Keys & Packages (`TC-12`, `TC-15`–`TC-17`, `TC-20`–`TC-21`):** Null/EC/1024-bit public & private keys, empty/garbage/truncated/swapped `.pem` files, truncated wire packages, invalid magic, unsupported versions (`0, 3, 99, 255`), invalid suite/field lengths, and trailing bytes.
+- **Replay Protection & End-to-End Integration (`TC-23`–`TC-26`):** First-time delivery acceptance, duplicate replay rejection, distinct re-encryption acceptance, persistent cache reload across runs, GCM AAD rejection of forged `message_id`/`timestamp_ms`, TTL freshness checks, legacy v1 SHA-256 replay protection, and full file workflow integration.
+
+### Integrated Attack Simulations (`ATK-01` – `ATK-05`)
+
+1. **RSA Factorization (`rsa_factorization.cpp`)** — Pollard's Rho (56-bit) & Fermat (close-prime 128-bit) vs. `>=2048`-bit guard and RSA-4096.
+2. **MITM 1-Bit Tampering (`mitm_tamper_attack.cpp`)** — Rejects 5/5 bit flips (`ciphertext`, `iv`, `tag`, `encrypted_aes_key`, `message_id_aad`).
+3. **AES-GCM Nonce Reuse (`gcm_nonce_reuse.cpp`)** — Keystream cancellation exploit vs. 20/20 unique IVs and session keys.
+4. **RSA Malleability (`rsa_malleability.cpp`)** — Textbook `c' = c*2^e mod n` attack vs. RSA-4096-OAEP (SHA-256) rejection.
+5. **Replay Attack (`replay_attack.cpp`)** — Demonstrates stateless replay vulnerability (`2/2` accepted) alongside Week 10 `ReplayProtectionStore` + authenticated v2 `message_id` AAD mitigation (`delivery #1` accepted, `replay #2` rejected, forged `message_id` rejected).
+
+### Test Execution Log
+
+Full reproducible test results, inputs, expected/actual outcomes, and summary metrics are recorded in:
+
+- [docs/WEEK10_TEST_EXECUTION_LOG.md](file:///c:/SEM%205/Cryptography/CRP%20AAT/Hybrid-cryptographic-secure-messaging/docs/WEEK10_TEST_EXECUTION_LOG.md)
 
 ---
 
@@ -291,7 +331,7 @@ $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 - **Authenticated Encryption Only:** Uses AES-256-GCM with header AAD binding; unauthenticated modes (ECB/CBC without MAC) are avoided.
 - **No Textbook RSA:** Uses OpenSSL EVP RSA-OAEP with SHA-256 for both OAEP and MGF1 digests.
 - **Memory & File Hygiene:** Sensitive buffers (AES session keys, candidate plaintext) are cleansed with `OPENSSL_cleanse`. Generated keys (`keys/*.pem`) and encrypted packages (`output/*.hcm`) are excluded from version control via `.gitignore`.
-- **Academic Scope Disclaimer:** This implementation is designed for academic demonstration of hybrid cryptography. A production messaging deployment would additionally require authenticated public-key distribution (PKI/certificates or key-transparency), passphrase-protected or hardware-backed private key storage (HSM/TPM), forward secrecy (e.g., ephemeral ECDH), replay protection, and formal security auditing.
+- **Academic Scope Disclaimer:** This implementation is designed for academic demonstration of hybrid cryptography, cryptanalysis, and replay-protection integration. A production messaging deployment would additionally require authenticated public-key distribution (PKI/certificates or key-transparency), passphrase-protected or hardware-backed private key storage (HSM/TPM), forward secrecy (e.g., ephemeral ECDH), bounded/pruned replay cache rotation, and formal security auditing.
 
 ---
 

@@ -77,3 +77,9 @@ endif()
 enable_testing()
 add_test(NAME HybridCryptoTests COMMAND test_crypto)
 add_test(NAME HybridCryptoAttacks COMMAND attack_suite)
+
+add_custom_target(run_all_tests
+    COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
+    DEPENDS test_crypto attack_suite
+    USES_TERMINAL
+)

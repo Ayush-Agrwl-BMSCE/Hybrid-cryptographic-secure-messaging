@@ -12,11 +12,9 @@ AttackResult run_replay_attack(EVP_PKEY* rsa_keypair) {
     const auto start = std::chrono::steady_clock::now();
 
     AttackResult result;
-    result.name = "Attack 5: Valid HCM1 Package Replay Attack";
-    result.table_exploit = "Replayed HCM1 accepted 2/2 times";
-    result.table_mitigation = "GAP (needs Week 10 nonce/timestamp)";
-    result.table_exploit = "Replayed HCM1 accepted 2/2 times";
-    result.table_mitigation = "GAP IDENTIFIED (needs Week 10 nonce/sig)";
+    result.name = "Attack 5: Valid Package Replay Attack vs. Week 10 Anti-Replay";
+    result.table_exploit = "Stateless AEAD accepted replay 2/2";
+    result.table_mitigation = "MITIGATED (v2 ID+AAD & replay store)";
 
     if (!rsa_keypair) {
         result.vulnerable_outcome = "Missing RSA-4096 keypair.";
@@ -38,48 +36,80 @@ AttackResult run_replay_attack(EVP_PKEY* rsa_keypair) {
 
     std::vector<uint8_t> captured_wire_bytes;
     if (!serialize_package(pkg, captured_wire_bytes, err)) {
-        result.vulnerable_outcome = "Failed to serialize HCM1 package: " + err;
+        result.vulnerable_outcome = "Failed to serialize package: " + err;
         result.passed = false;
         return result;
     }
 
-    // Delivery #1: Legitimate recipient processes captured HCM1 wire stream
-    HybridMessagePackage rx_pkg_1;
-    std::string plaintext_1;
-    const bool first_ok =
-        deserialize_package(captured_wire_bytes, rx_pkg_1, err) &&
-        hybrid_decrypt_message(rx_pkg_1, rsa_keypair, plaintext_1, err) &&
-        (plaintext_1 == original_msg);
+    // Part A: Demonstrate stateless vulnerability when ReplayProtectionStore is NOT used
+    HybridMessagePackage stateless_rx1;
+    HybridMessagePackage stateless_rx2;
+    std::string stateless_pt1;
+    std::string stateless_pt2;
+    const bool stateless_first_ok =
+        deserialize_package(captured_wire_bytes, stateless_rx1, err) &&
+        hybrid_decrypt_message(stateless_rx1, rsa_keypair, stateless_pt1, err) &&
+        (stateless_pt1 == original_msg);
+    const bool stateless_replay_ok =
+        deserialize_package(captured_wire_bytes, stateless_rx2, err) &&
+        hybrid_decrypt_message(stateless_rx2, rsa_keypair, stateless_pt2, err) &&
+        (stateless_pt2 == original_msg);
 
-    // Delivery #2: Attacker replays the exact captured HCM1 byte stream unchanged
-    HybridMessagePackage rx_pkg_2;
-    std::string plaintext_2;
-    const bool replay_ok =
-        deserialize_package(captured_wire_bytes, rx_pkg_2, err) &&
-        hybrid_decrypt_message(rx_pkg_2, rsa_keypair, plaintext_2, err) &&
-        (plaintext_2 == original_msg);
+    // Part B: Verify Week 10 ReplayProtectionStore + authenticated v2 message_id AAD
+    ReplayProtectionStore replay_store;
+    HybridMessagePackage prot_rx1;
+    HybridMessagePackage prot_rx2;
+    std::string prot_pt1;
+    std::string prot_pt2 = "UNVERIFIED_SENTINEL";
+    std::string prot_err;
 
-    secure_zero(plaintext_1);
-    secure_zero(plaintext_2);
+    const bool prot_first_ok =
+        deserialize_package(captured_wire_bytes, prot_rx1, err) &&
+        hybrid_decrypt_message_protected(prot_rx1, rsa_keypair, replay_store, prot_pt1, err) &&
+        (prot_pt1 == original_msg);
+
+    const bool prot_replay_rejected =
+        deserialize_package(captured_wire_bytes, prot_rx2, err) &&
+        !hybrid_decrypt_message_protected(prot_rx2, rsa_keypair, replay_store, prot_pt2, prot_err) &&
+        prot_pt2.empty();
+
+    // Part C: Attacker mutates message_id in captured wire bytes to evade replay cache ->
+    // AES-256-GCM AAD authentication must reject the forged header.
+    bool forged_header_rejected = false;
+    if (!prot_rx2.message_id.empty()) {
+        HybridMessagePackage forged = prot_rx2;
+        forged.message_id[0] ^= 0x01u;
+        std::string forged_pt = "UNVERIFIED_SENTINEL";
+        std::string forged_err;
+        forged_header_rejected =
+            !hybrid_decrypt_message_protected(forged, rsa_keypair, replay_store, forged_pt, forged_err) &&
+            forged_pt.empty();
+    }
+
+    secure_zero(stateless_pt1);
+    secure_zero(stateless_pt2);
+    secure_zero(prot_pt1);
 
     const auto end = std::chrono::steady_clock::now();
     result.duration_ms =
         std::chrono::duration<double, std::milli>(end - start).count();
 
     std::ostringstream vuln;
-    vuln << "Captured valid " << captured_wire_bytes.size()
-         << "-byte HCM1 stream and replayed it unchanged: delivery #1 "
-         << (first_ok ? "SUCCEEDED" : "FAILED")
-         << ", replay #2 " << (replay_ok ? "SUCCEEDED" : "FAILED")
-         << " (identical plaintext accepted twice).";
+    vuln << "Without replay state, captured " << captured_wire_bytes.size()
+         << "-byte stream replayed unchanged: delivery #1 "
+         << (stateless_first_ok ? "SUCCEEDED" : "FAILED")
+         << ", replay #2 " << (stateless_replay_ok ? "SUCCEEDED" : "FAILED") << ".";
     result.vulnerable_outcome = vuln.str();
 
-    result.hybrid_mitigation =
-        "EXPECTED ARCHITECTURAL GAP: Authenticated encryption (AES-256-GCM + RSA-OAEP) "
-        "verifies integrity/confidentiality per packet, not freshness; Week 10 will add "
-        "timestamps/monotonic sequence nonces (or RSA-PSS signatures) to reject replays.";
+    std::ostringstream mit;
+    mit << "Week 10 ReplayProtectionStore + v2 authenticated 128-bit message_id AAD: "
+        << "delivery #1=" << (prot_first_ok ? "ACCEPTED" : "REJECTED")
+        << ", replay #2=" << (prot_replay_rejected ? "REJECTED" : "ACCEPTED")
+        << ", forged message_id header=" << (forged_header_rejected ? "REJECTED" : "ACCEPTED") << ".";
+    result.hybrid_mitigation = mit.str();
 
-    result.passed = first_ok && replay_ok;
+    result.passed = stateless_first_ok && stateless_replay_ok &&
+                    prot_first_ok && prot_replay_rejected && forged_header_rejected;
     return result;
 }
 

@@ -10,6 +10,7 @@ namespace {
 constexpr const char* DEFAULT_PRIVATE_KEY_PATH = "keys/private_key.pem";
 constexpr const char* DEFAULT_PUBLIC_KEY_PATH = "keys/public_key.pem";
 constexpr const char* DEFAULT_PACKAGE_PATH = "output/encrypted_message.hcm";
+constexpr const char* DEFAULT_REPLAY_CACHE_PATH = "output/replay_cache.db";
 
 void print_banner() {
     std::cout << "\n==========================================\n"
@@ -111,12 +112,19 @@ void handle_decrypt_message() {
 
     std::string plaintext;
     std::string error;
-    if (!hybrid_crypto::hybrid_decrypt_from_file(in_path, priv_path, plaintext, error)) {
+    hybrid_crypto::ReplayProtectionStore replay_store(DEFAULT_REPLAY_CACHE_PATH);
+    if (!replay_store.load(error)) {
+        std::cerr << "[ERROR] Failed to initialize replay protection store: " << error << "\n";
+        return;
+    }
+
+    if (!hybrid_crypto::hybrid_decrypt_from_file_protected(
+            in_path, priv_path, replay_store, plaintext, error)) {
         std::cerr << "[ERROR] Decryption/authentication failed: " << error << "\n";
         return;
     }
 
-    std::cout << "[SUCCESS] Authentication verified and message decrypted.\n"
+    std::cout << "[SUCCESS] Authentication & replay protection verified; message decrypted.\n"
               << "------------------------------------------\n"
               << "Recovered Plaintext:\n"
               << plaintext << "\n"

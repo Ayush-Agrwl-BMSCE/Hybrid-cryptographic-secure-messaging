@@ -1,8 +1,13 @@
 #include "crypto_utils.h"
 
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
+
+#include <openssl/evp.h>
 
 namespace hybrid_crypto {
 
@@ -28,6 +33,17 @@ void append_u32_be(std::vector<uint8_t>& out, uint32_t value) {
     out.push_back(static_cast<uint8_t>(value & 0xFFu));
 }
 
+void append_u64_be(std::vector<uint8_t>& out, uint64_t value) {
+    out.push_back(static_cast<uint8_t>((value >> 56) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 48) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 40) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 32) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+}
+
 uint16_t read_u16_be(const uint8_t* ptr) {
     return static_cast<uint16_t>(
         (static_cast<uint16_t>(ptr[0]) << 8) |
@@ -41,14 +57,36 @@ uint32_t read_u32_be(const uint8_t* ptr) {
            static_cast<uint32_t>(ptr[3]);
 }
 
-std::vector<uint8_t> build_header_raw(uint16_t version,
-                                      uint16_t suite_id,
-                                      uint32_t enc_key_len,
-                                      uint32_t iv_len,
-                                      uint32_t tag_len,
-                                      uint32_t ct_len) {
+uint64_t read_u64_be(const uint8_t* ptr) {
+    return (static_cast<uint64_t>(ptr[0]) << 56) |
+           (static_cast<uint64_t>(ptr[1]) << 48) |
+           (static_cast<uint64_t>(ptr[2]) << 40) |
+           (static_cast<uint64_t>(ptr[3]) << 32) |
+           (static_cast<uint64_t>(ptr[4]) << 24) |
+           (static_cast<uint64_t>(ptr[5]) << 16) |
+           (static_cast<uint64_t>(ptr[6]) << 8) |
+           static_cast<uint64_t>(ptr[7]);
+}
+
+std::string bytes_to_hex(const uint8_t* data, std::size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (std::size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0x0Fu]);
+        out.push_back(kHex[data[i] & 0x0Fu]);
+    }
+    return out;
+}
+
+std::vector<uint8_t> build_header_raw_v1(uint16_t version,
+                                         uint16_t suite_id,
+                                         uint32_t enc_key_len,
+                                         uint32_t iv_len,
+                                         uint32_t tag_len,
+                                         uint32_t ct_len) {
     std::vector<uint8_t> header;
-    header.reserve(PACKAGE_HEADER_SIZE);
+    header.reserve(PACKAGE_HEADER_SIZE_V1);
     header.insert(header.end(), PACKAGE_MAGIC, PACKAGE_MAGIC + sizeof(PACKAGE_MAGIC));
     append_u16_be(header, version);
     append_u16_be(header, suite_id);
@@ -59,16 +97,235 @@ std::vector<uint8_t> build_header_raw(uint16_t version,
     return header;
 }
 
+std::vector<uint8_t> build_header_raw_v2(uint16_t suite_id,
+                                         uint32_t enc_key_len,
+                                         uint32_t iv_len,
+                                         uint32_t tag_len,
+                                         uint32_t ct_len,
+                                         uint64_t timestamp_ms,
+                                         const std::vector<uint8_t>& message_id) {
+    std::vector<uint8_t> header = build_header_raw_v1(
+        PACKAGE_FORMAT_VERSION_V2, suite_id, enc_key_len, iv_len, tag_len, ct_len);
+    header.reserve(PACKAGE_HEADER_SIZE_V2);
+    append_u64_be(header, timestamp_ms);
+    if (message_id.size() == MESSAGE_ID_SIZE) {
+        header.insert(header.end(), message_id.begin(), message_id.end());
+    } else {
+        header.resize(PACKAGE_HEADER_SIZE_V2, 0);
+    }
+    return header;
+}
+
+bool is_supported_version(uint16_t version) noexcept {
+    return version == PACKAGE_FORMAT_VERSION_V1 ||
+           version == PACKAGE_FORMAT_VERSION_V2;
+}
+
+std::string trim_ascii(const std::string& input) {
+    std::size_t start = 0;
+    while (start < input.size() &&
+           (input[start] == ' ' || input[start] == '\t' ||
+            input[start] == '\r' || input[start] == '\n')) {
+        ++start;
+    }
+    std::size_t end = input.size();
+    while (end > start &&
+           (input[end - 1] == ' ' || input[end - 1] == '\t' ||
+            input[end - 1] == '\r' || input[end - 1] == '\n')) {
+        --end;
+    }
+    return input.substr(start, end - start);
+}
+
 }  // namespace
 
+// ============================================================================
+// ReplayProtectionStore Implementation
+// ============================================================================
+
+ReplayProtectionStore::ReplayProtectionStore(std::string storage_path,
+                                             uint64_t max_age_ms,
+                                             uint64_t max_future_skew_ms)
+    : storage_path_(std::move(storage_path)),
+      max_age_ms_(max_age_ms),
+      max_future_skew_ms_(max_future_skew_ms) {}
+
+uint64_t ReplayProtectionStore::current_epoch_ms() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+std::string ReplayProtectionStore::compute_replay_key(const HybridMessagePackage& package) {
+    if (package.version == PACKAGE_FORMAT_VERSION_V2 &&
+        package.message_id.size() == MESSAGE_ID_SIZE) {
+        return "v2:" + bytes_to_hex(package.message_id.data(), package.message_id.size());
+    }
+
+    // Legacy v1 fallback: hash canonical serialized fields with SHA-256
+    std::vector<uint8_t> canonical = build_package_header(package);
+    canonical.insert(canonical.end(),
+                     package.encrypted_aes_key.begin(),
+                     package.encrypted_aes_key.end());
+    canonical.insert(canonical.end(), package.iv.begin(), package.iv.end());
+    canonical.insert(canonical.end(), package.tag.begin(), package.tag.end());
+    canonical.insert(canonical.end(), package.ciphertext.begin(), package.ciphertext.end());
+
+    uint8_t digest[32] = {0};
+    unsigned int digest_len = 0;
+    if (EVP_Digest(canonical.data(), canonical.size(), digest, &digest_len,
+                   EVP_sha256(), nullptr) == 1 && digest_len == 32) {
+        return "v1:" + bytes_to_hex(digest, digest_len);
+    }
+    return "v1:invalid";
+}
+
+bool ReplayProtectionStore::load(std::string& error_out) {
+    seen_keys_.clear();
+    if (storage_path_.empty()) {
+        return true;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(storage_path_, ec)) {
+        if (ec) {
+            error_out = "Failed to check replay cache path: " + storage_path_;
+            return false;
+        }
+        return true;  // First run: no cache file yet
+    }
+
+    std::ifstream ifs(storage_path_);
+    if (!ifs.is_open()) {
+        error_out = "Failed to open replay cache file for reading: " + storage_path_;
+        return false;
+    }
+
+    std::string line;
+    while (std::getline(ifs, line)) {
+        const std::string key = trim_ascii(line);
+        if (!key.empty()) {
+            seen_keys_.insert(key);
+        }
+    }
+    if (ifs.bad()) {
+        error_out = "I/O error while reading replay cache file: " + storage_path_;
+        return false;
+    }
+    return true;
+}
+
+bool ReplayProtectionStore::check_freshness(const HybridMessagePackage& package,
+                                            uint64_t now_ms,
+                                            std::string& reason_out) const {
+    if (package.version >= PACKAGE_FORMAT_VERSION_V2 && max_age_ms_ > 0) {
+        if (package.timestamp_ms > now_ms &&
+            (package.timestamp_ms - now_ms) > max_future_skew_ms_) {
+            reason_out = "Replay/freshness rejected: message timestamp is too far in the future.";
+            return false;
+        }
+        if (now_ms > package.timestamp_ms &&
+            (now_ms - package.timestamp_ms) > max_age_ms_) {
+            reason_out = "Replay/freshness rejected: message timestamp has expired.";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReplayProtectionStore::is_replay(const HybridMessagePackage& package,
+                                      std::string& reason_out) const {
+    if (!check_freshness(package, current_epoch_ms(), reason_out)) {
+        return true;
+    }
+    const std::string key = compute_replay_key(package);
+    if (seen_keys_.find(key) != seen_keys_.end()) {
+        reason_out = "Replay detected: duplicate message (" + key + ") has already been processed.";
+        return true;
+    }
+    return false;
+}
+
+bool ReplayProtectionStore::record(const HybridMessagePackage& package,
+                                   std::string& error_out) {
+    const std::string key = compute_replay_key(package);
+    if (!seen_keys_.insert(key).second) {
+        error_out = "Replay detected while recording message (" + key + ").";
+        return false;
+    }
+
+    if (!storage_path_.empty()) {
+        try {
+            std::filesystem::path p(storage_path_);
+            if (p.has_parent_path()) {
+                std::filesystem::create_directories(p.parent_path());
+            }
+        } catch (const std::filesystem::filesystem_error& ex) {
+            error_out = std::string("Failed to prepare replay cache directory: ") + ex.what();
+            return false;
+        }
+
+        std::ofstream ofs(storage_path_, std::ios::app);
+        if (!ofs.is_open()) {
+            error_out = "Failed to open replay cache file for writing: " + storage_path_;
+            return false;
+        }
+        ofs << key << "\n";
+        ofs.flush();
+        if (!ofs.good()) {
+            error_out = "Failed to persist replay entry to: " + storage_path_;
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool ReplayProtectionStore::clear(std::string& error_out) {
+    seen_keys_.clear();
+    if (!storage_path_.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(storage_path_, ec)) {
+            std::filesystem::remove(storage_path_, ec);
+            if (ec) {
+                error_out = "Failed to remove replay cache file: " + storage_path_;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::size_t ReplayProtectionStore::size() const noexcept {
+    return seen_keys_.size();
+}
+
+const std::string& ReplayProtectionStore::storage_path() const noexcept {
+    return storage_path_;
+}
+
+// ============================================================================
+// Header & Hybrid Encryption / Decryption
+// ============================================================================
+
 std::vector<uint8_t> build_package_header(const HybridMessagePackage& package) {
-    return build_header_raw(
-        package.version,
+    if (package.version == PACKAGE_FORMAT_VERSION_V1) {
+        return build_header_raw_v1(
+            package.version,
+            package.suite_id,
+            static_cast<uint32_t>(package.encrypted_aes_key.size()),
+            static_cast<uint32_t>(package.iv.size()),
+            static_cast<uint32_t>(package.tag.size()),
+            static_cast<uint32_t>(package.ciphertext.size()));
+    }
+    return build_header_raw_v2(
         package.suite_id,
         static_cast<uint32_t>(package.encrypted_aes_key.size()),
         static_cast<uint32_t>(package.iv.size()),
         static_cast<uint32_t>(package.tag.size()),
-        static_cast<uint32_t>(package.ciphertext.size()));
+        static_cast<uint32_t>(package.ciphertext.size()),
+        package.timestamp_ms,
+        package.message_id);
 }
 
 bool hybrid_encrypt_message(const std::string& plaintext,
@@ -103,16 +360,24 @@ bool hybrid_encrypt_message(const std::string& plaintext,
         return false;
     }
 
-    // 3. Bind canonical package header as GCM Associated Authenticated Data (AAD)
-    const std::vector<uint8_t> aad = build_header_raw(
-        PACKAGE_FORMAT_VERSION,
+    // 3. Generate unique 128-bit replay-protection message ID and UTC timestamp
+    std::vector<uint8_t> message_id;
+    if (!generate_random_bytes(message_id, MESSAGE_ID_SIZE, error_out)) {
+        return false;
+    }
+    const uint64_t timestamp_ms = ReplayProtectionStore::current_epoch_ms();
+
+    // 4. Bind canonical 48-byte v2 package header (including timestamp & message_id) as GCM AAD
+    const std::vector<uint8_t> aad = build_header_raw_v2(
         SUITE_RSA4096_OAEP_AES256_GCM,
         static_cast<uint32_t>(encrypted_key.size()),
         static_cast<uint32_t>(AES_GCM_IV_SIZE),
         static_cast<uint32_t>(AES_GCM_TAG_SIZE),
-        static_cast<uint32_t>(plaintext.size()));
+        static_cast<uint32_t>(plaintext.size()),
+        timestamp_ms,
+        message_id);
 
-    // 4. Encrypt plaintext with AES-256-GCM
+    // 5. Encrypt plaintext with AES-256-GCM
     std::vector<uint8_t> plaintext_bytes(plaintext.begin(), plaintext.end());
     SensitiveVectorGuard pt_guard{plaintext_bytes};
 
@@ -121,8 +386,10 @@ bool hybrid_encrypt_message(const std::string& plaintext,
         return false;
     }
 
-    out_package.version = PACKAGE_FORMAT_VERSION;
+    out_package.version = PACKAGE_FORMAT_VERSION_V2;
     out_package.suite_id = SUITE_RSA4096_OAEP_AES256_GCM;
+    out_package.timestamp_ms = timestamp_ms;
+    out_package.message_id = std::move(message_id);
     out_package.encrypted_aes_key = std::move(encrypted_key);
     out_package.iv = std::move(aes_out.iv);
     out_package.tag = std::move(aes_out.tag);
@@ -141,12 +408,17 @@ bool hybrid_decrypt_message(const HybridMessagePackage& package,
         error_out = "Recipient private key is null.";
         return false;
     }
-    if (package.version != PACKAGE_FORMAT_VERSION) {
+    if (!is_supported_version(package.version)) {
         error_out = "Unsupported package format version: " + std::to_string(package.version);
         return false;
     }
     if (package.suite_id != SUITE_RSA4096_OAEP_AES256_GCM) {
         error_out = "Unsupported cryptographic suite ID: " + std::to_string(package.suite_id);
+        return false;
+    }
+    if (package.version == PACKAGE_FORMAT_VERSION_V2 &&
+        package.message_id.size() != MESSAGE_ID_SIZE) {
+        error_out = "Malformed message_id length in v2 package.";
         return false;
     }
     if (package.encrypted_aes_key.empty() ||
@@ -181,7 +453,7 @@ bool hybrid_decrypt_message(const HybridMessagePackage& package,
         return false;
     }
 
-    // 2. Reconstruct canonical header as AAD and perform authenticated AES-256-GCM decryption
+    // 2. Reconstruct canonical header (including v2 replay metadata) as AAD and decrypt
     const std::vector<uint8_t> aad = build_package_header(package);
     AesGcmCiphertext aes_in;
     aes_in.iv = package.iv;
@@ -199,17 +471,61 @@ bool hybrid_decrypt_message(const HybridMessagePackage& package,
     return true;
 }
 
+bool hybrid_decrypt_message_protected(const HybridMessagePackage& package,
+                                      EVP_PKEY* recipient_private_key,
+                                      ReplayProtectionStore& replay_store,
+                                      std::string& out_plaintext,
+                                      std::string& error_out) {
+    secure_zero(out_plaintext);
+    out_plaintext.clear();
+
+    if (!is_supported_version(package.version)) {
+        error_out = "Unsupported package format version: " + std::to_string(package.version);
+        return false;
+    }
+    if (package.version == PACKAGE_FORMAT_VERSION_V2 &&
+        package.message_id.size() != MESSAGE_ID_SIZE) {
+        error_out = "Malformed message_id length in v2 package.";
+        return false;
+    }
+
+    // Reject duplicate / stale submissions before expensive RSA decryption
+    if (replay_store.is_replay(package, error_out)) {
+        return false;
+    }
+
+    std::string candidate_plaintext;
+    if (!hybrid_decrypt_message(package, recipient_private_key, candidate_plaintext, error_out)) {
+        secure_zero(candidate_plaintext);
+        return false;
+    }
+
+    // Persist replay marker ONLY after cryptographic authentication succeeds
+    if (!replay_store.record(package, error_out)) {
+        secure_zero(candidate_plaintext);
+        return false;
+    }
+
+    out_plaintext = std::move(candidate_plaintext);
+    return true;
+}
+
 bool serialize_package(const HybridMessagePackage& package,
                        std::vector<uint8_t>& out_bytes,
                        std::string& error_out) {
     out_bytes.clear();
 
-    if (package.version != PACKAGE_FORMAT_VERSION) {
+    if (!is_supported_version(package.version)) {
         error_out = "Invalid package version for serialization.";
         return false;
     }
     if (package.suite_id != SUITE_RSA4096_OAEP_AES256_GCM) {
         error_out = "Invalid cryptographic suite ID for serialization.";
+        return false;
+    }
+    if (package.version == PACKAGE_FORMAT_VERSION_V2 &&
+        package.message_id.size() != MESSAGE_ID_SIZE) {
+        error_out = "Invalid v2 message_id length for serialization.";
         return false;
     }
     if (package.encrypted_aes_key.empty() ||
@@ -254,8 +570,8 @@ bool deserialize_package(const std::vector<uint8_t>& bytes,
                          std::string& error_out) {
     out_package = HybridMessagePackage{};
 
-    if (bytes.size() < PACKAGE_HEADER_SIZE) {
-        error_out = "Malformed package: file is smaller than the 24-byte header.";
+    if (bytes.size() < PACKAGE_HEADER_SIZE_V1) {
+        error_out = "Malformed package: file is smaller than the minimum 24-byte header.";
         return false;
     }
 
@@ -271,7 +587,7 @@ bool deserialize_package(const std::vector<uint8_t>& bytes,
     const uint32_t tag_len = read_u32_be(bytes.data() + 16);
     const uint32_t ct_len = read_u32_be(bytes.data() + 20);
 
-    if (version != PACKAGE_FORMAT_VERSION) {
+    if (!is_supported_version(version)) {
         error_out = "Unsupported package version: " + std::to_string(version);
         return false;
     }
@@ -279,6 +595,14 @@ bool deserialize_package(const std::vector<uint8_t>& bytes,
         error_out = "Unsupported cryptographic suite ID: " + std::to_string(suite_id);
         return false;
     }
+
+    const std::size_t header_size =
+        (version == PACKAGE_FORMAT_VERSION_V1) ? PACKAGE_HEADER_SIZE_V1 : PACKAGE_HEADER_SIZE_V2;
+    if (bytes.size() < header_size) {
+        error_out = "Malformed v2 package: truncated before 48-byte header completes.";
+        return false;
+    }
+
     if (enc_key_len == 0 || enc_key_len > MAX_ENCRYPTED_KEY_SIZE) {
         error_out = "Malformed package: invalid encrypted AES key length.";
         return false;
@@ -297,7 +621,7 @@ bool deserialize_package(const std::vector<uint8_t>& bytes,
     }
 
     const uint64_t expected_total =
-        static_cast<uint64_t>(PACKAGE_HEADER_SIZE) +
+        static_cast<uint64_t>(header_size) +
         static_cast<uint64_t>(enc_key_len) +
         static_cast<uint64_t>(iv_len) +
         static_cast<uint64_t>(tag_len) +
@@ -310,9 +634,20 @@ bool deserialize_package(const std::vector<uint8_t>& bytes,
         return false;
     }
 
-    std::size_t offset = PACKAGE_HEADER_SIZE;
     out_package.version = version;
     out_package.suite_id = suite_id;
+
+    if (version == PACKAGE_FORMAT_VERSION_V2) {
+        out_package.timestamp_ms = read_u64_be(bytes.data() + 24);
+        out_package.message_id.assign(
+            bytes.begin() + 32,
+            bytes.begin() + static_cast<std::ptrdiff_t>(PACKAGE_HEADER_SIZE_V2));
+    } else {
+        out_package.timestamp_ms = 0;
+        out_package.message_id.clear();
+    }
+
+    std::size_t offset = header_size;
 
     out_package.encrypted_aes_key.assign(
         bytes.begin() + static_cast<std::ptrdiff_t>(offset),
@@ -386,7 +721,7 @@ bool load_package_from_file(const std::string& file_path,
         return false;
     }
     const uintmax_t max_allowed_file =
-        PACKAGE_HEADER_SIZE + MAX_ENCRYPTED_KEY_SIZE + AES_GCM_IV_SIZE +
+        PACKAGE_HEADER_SIZE_V2 + MAX_ENCRYPTED_KEY_SIZE + AES_GCM_IV_SIZE +
         AES_GCM_TAG_SIZE + MAX_CIPHERTEXT_SIZE;
     if (file_sz > max_allowed_file) {
         error_out = "Encrypted package file exceeds maximum allowed size.";
@@ -447,6 +782,28 @@ bool hybrid_decrypt_from_file(const std::string& input_file_path,
     }
 
     return hybrid_decrypt_message(package, priv_key.get(), out_plaintext, error_out);
+}
+
+bool hybrid_decrypt_from_file_protected(const std::string& input_file_path,
+                                        const std::string& private_key_path,
+                                        ReplayProtectionStore& replay_store,
+                                        std::string& out_plaintext,
+                                        std::string& error_out) {
+    secure_zero(out_plaintext);
+    out_plaintext.clear();
+
+    EvpPkeyPtr priv_key = load_private_key_pem(private_key_path, error_out);
+    if (!priv_key) {
+        return false;
+    }
+
+    HybridMessagePackage package;
+    if (!load_package_from_file(input_file_path, package, error_out)) {
+        return false;
+    }
+
+    return hybrid_decrypt_message_protected(
+        package, priv_key.get(), replay_store, out_plaintext, error_out);
 }
 
 }  // namespace hybrid_crypto

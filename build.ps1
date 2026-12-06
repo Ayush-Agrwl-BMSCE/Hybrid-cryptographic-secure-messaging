@@ -1,7 +1,13 @@
 param(
     [switch]$RunTests,
-    [switch]$RunAttacks
+    [switch]$RunAttacks,
+    [switch]$RunAll
 )
+
+if ($RunAll) {
+    $RunTests = $true
+    $RunAttacks = $true
+}
 
 $ErrorActionPreference = "Stop"
 
@@ -117,5 +123,11 @@ if ($RunAttacks) {
 }
 
 if ($RunTests -or $RunAttacks) {
+    Write-Host ""
+    if ($OverallExitCode -eq 0) {
+        Write-Host "ALL EXECUTED TEST SUITES PASSED (exit code 0)."
+    } else {
+        Write-Host "TEST SUITE FAILURE DETECTED (exit code $OverallExitCode)."
+    }
     exit $OverallExitCode
 }

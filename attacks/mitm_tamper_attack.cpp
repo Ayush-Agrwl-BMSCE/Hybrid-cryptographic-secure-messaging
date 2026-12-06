@@ -12,7 +12,7 @@ AttackResult run_mitm_tamper_attack(EVP_PKEY* rsa_keypair) {
     AttackResult result;
     result.name = "Attack 2: Active MITM Single-Bit Tampering on HybridMessagePackage";
     result.table_exploit = "Raw stream flips corrupt plaintext";
-    result.table_mitigation = "MITIGATED (4/4 fields rejected)";
+    result.table_mitigation = "MITIGATED (5/5 fields rejected)";
 
     if (!rsa_keypair) {
         result.vulnerable_outcome = "Missing RSA-4096 keypair.";
@@ -77,6 +77,14 @@ AttackResult run_mitm_tamper_attack(EVP_PKEY* rsa_keypair) {
         key_rejected = test_bit_flip(tampered);
     }
 
+    // (e) 1-bit flip in v2 authenticated header message_id (GCM AAD)
+    bool id_rejected = false;
+    if (!valid_pkg.message_id.empty()) {
+        HybridMessagePackage tampered = valid_pkg;
+        tampered.message_id[0] ^= 0x01u;
+        id_rejected = test_bit_flip(tampered);
+    }
+
     const auto end = std::chrono::steady_clock::now();
     result.duration_ms =
         std::chrono::duration<double, std::milli>(end - start).count();
@@ -86,14 +94,15 @@ AttackResult run_mitm_tamper_attack(EVP_PKEY* rsa_keypair) {
         "propagate 1-bit flips into corrupted plaintext or malleable fields.";
 
     std::ostringstream mit;
-    mit << "AES-256-GCM + RSA-OAEP rejected all 4 single-bit flips with empty plaintext: "
+    mit << "AES-256-GCM + RSA-OAEP rejected all 5 single-bit flips with empty plaintext: "
         << "ciphertext=" << (ct_rejected ? "REJECTED" : "ACCEPTED")
         << ", iv=" << (iv_rejected ? "REJECTED" : "ACCEPTED")
         << ", tag=" << (tag_rejected ? "REJECTED" : "ACCEPTED")
-        << ", encrypted_aes_key=" << (key_rejected ? "REJECTED" : "ACCEPTED") << ".";
+        << ", encrypted_aes_key=" << (key_rejected ? "REJECTED" : "ACCEPTED")
+        << ", message_id_aad=" << (id_rejected ? "REJECTED" : "ACCEPTED") << ".";
     result.hybrid_mitigation = mit.str();
 
-    result.passed = baseline_ok && ct_rejected && iv_rejected && tag_rejected && key_rejected;
+    result.passed = baseline_ok && ct_rejected && iv_rejected && tag_rejected && key_rejected && id_rejected;
     return result;
 }
 

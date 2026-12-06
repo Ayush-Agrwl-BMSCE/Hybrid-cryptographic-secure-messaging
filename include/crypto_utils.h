@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <openssl/bio.h>
@@ -20,11 +21,20 @@ constexpr std::size_t AES_GCM_TAG_SIZE = 16;  // 128 bits
 
 // Binary package serialization constants
 constexpr uint8_t PACKAGE_MAGIC[4] = {'H', 'C', 'M', '1'};
-constexpr uint16_t PACKAGE_FORMAT_VERSION = 1;
+constexpr uint16_t PACKAGE_FORMAT_VERSION_V1 = 1;
+constexpr uint16_t PACKAGE_FORMAT_VERSION_V2 = 2;
+constexpr uint16_t PACKAGE_FORMAT_VERSION = PACKAGE_FORMAT_VERSION_V2;
 constexpr uint16_t SUITE_RSA4096_OAEP_AES256_GCM = 1;
-constexpr std::size_t PACKAGE_HEADER_SIZE = 24;
+constexpr std::size_t PACKAGE_HEADER_SIZE_V1 = 24;
+constexpr std::size_t PACKAGE_HEADER_SIZE_V2 = 48;
+constexpr std::size_t PACKAGE_HEADER_SIZE = PACKAGE_HEADER_SIZE_V2;
+constexpr std::size_t MESSAGE_ID_SIZE = 16;  // 128-bit random replay-protection nonce
 constexpr std::size_t MAX_ENCRYPTED_KEY_SIZE = 4096;
 constexpr std::size_t MAX_CIPHERTEXT_SIZE = 64u * 1024u * 1024u;  // 64 MiB
+
+// Replay protection defaults
+constexpr uint64_t DEFAULT_REPLAY_MAX_AGE_MS = 0;           // 0 = no TTL expiry unless configured
+constexpr uint64_t DEFAULT_REPLAY_FUTURE_SKEW_MS = 300000;  // 5 minutes clock skew allowance
 
 // RAII deleters for OpenSSL objects
 struct EvpPkeyDeleter {
@@ -134,19 +144,50 @@ bool rsa_oaep_decrypt(EVP_PKEY* private_key,
                       std::string& error_out);
 
 // ============================================================================
-// Module D: Hybrid Messaging Workflow & Binary Serialization (messaging.cpp)
+// Module D: Hybrid Messaging Workflow, Serialization & Replay Protection
 // ============================================================================
 
 struct HybridMessagePackage {
-    uint16_t version = PACKAGE_FORMAT_VERSION;
+    uint16_t version = PACKAGE_FORMAT_VERSION_V2;
     uint16_t suite_id = SUITE_RSA4096_OAEP_AES256_GCM;
+    uint64_t timestamp_ms = 0;         // Authenticated UTC epoch ms (v2)
+    std::vector<uint8_t> message_id;   // Authenticated 128-bit unique nonce (v2)
     std::vector<uint8_t> encrypted_aes_key;
     std::vector<uint8_t> iv;
     std::vector<uint8_t> tag;
     std::vector<uint8_t> ciphertext;
 };
 
-// Builds the canonical 24-byte header used both in serialization and as GCM AAD
+// Persistent/in-memory anti-replay tracker using authenticated v2 message IDs
+// (and SHA-256 package digests for legacy v1 packages).
+class ReplayProtectionStore {
+public:
+    explicit ReplayProtectionStore(std::string storage_path = "",
+                                   uint64_t max_age_ms = DEFAULT_REPLAY_MAX_AGE_MS,
+                                   uint64_t max_future_skew_ms = DEFAULT_REPLAY_FUTURE_SKEW_MS);
+
+    bool load(std::string& error_out);
+    bool is_replay(const HybridMessagePackage& package, std::string& reason_out) const;
+    bool check_freshness(const HybridMessagePackage& package,
+                         uint64_t now_ms,
+                         std::string& reason_out) const;
+    bool record(const HybridMessagePackage& package, std::string& error_out);
+    bool clear(std::string& error_out);
+
+    std::size_t size() const noexcept;
+    const std::string& storage_path() const noexcept;
+
+    static std::string compute_replay_key(const HybridMessagePackage& package);
+    static uint64_t current_epoch_ms() noexcept;
+
+private:
+    std::string storage_path_;
+    uint64_t max_age_ms_ = DEFAULT_REPLAY_MAX_AGE_MS;
+    uint64_t max_future_skew_ms_ = DEFAULT_REPLAY_FUTURE_SKEW_MS;
+    std::unordered_set<std::string> seen_keys_;
+};
+
+// Builds the canonical header (24 bytes for v1, 48 bytes for v2) used in serialization and GCM AAD
 std::vector<uint8_t> build_package_header(const HybridMessagePackage& package);
 
 bool hybrid_encrypt_message(const std::string& plaintext,
@@ -158,6 +199,12 @@ bool hybrid_decrypt_message(const HybridMessagePackage& package,
                             EVP_PKEY* recipient_private_key,
                             std::string& out_plaintext,
                             std::string& error_out);
+
+bool hybrid_decrypt_message_protected(const HybridMessagePackage& package,
+                                      EVP_PKEY* recipient_private_key,
+                                      ReplayProtectionStore& replay_store,
+                                      std::string& out_plaintext,
+                                      std::string& error_out);
 
 bool serialize_package(const HybridMessagePackage& package,
                        std::vector<uint8_t>& out_bytes,
@@ -184,6 +231,12 @@ bool hybrid_decrypt_from_file(const std::string& input_file_path,
                               const std::string& private_key_path,
                               std::string& out_plaintext,
                               std::string& error_out);
+
+bool hybrid_decrypt_from_file_protected(const std::string& input_file_path,
+                                        const std::string& private_key_path,
+                                        ReplayProtectionStore& replay_store,
+                                        std::string& out_plaintext,
+                                        std::string& error_out);
 
 // ============================================================================
 // Automated Cryptographic Test Runner (tests/test_crypto.cpp)
