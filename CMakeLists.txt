@@ -51,5 +51,29 @@ else()
     target_compile_options(test_crypto PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_executable(attack_suite
+    ${CORE_CRYPTO_SOURCES}
+    attacks/rsa_factorization.cpp
+    attacks/mitm_tamper_attack.cpp
+    attacks/gcm_nonce_reuse.cpp
+    attacks/rsa_malleability.cpp
+    attacks/replay_attack.cpp
+    attacks/attack_suite.cpp
+)
+
+target_include_directories(attack_suite PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/attacks
+)
+
+target_link_libraries(attack_suite PRIVATE OpenSSL::Crypto)
+
+if(MSVC)
+    target_compile_options(attack_suite PRIVATE /W4)
+else()
+    target_compile_options(attack_suite PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 enable_testing()
 add_test(NAME HybridCryptoTests COMMAND test_crypto)
+add_test(NAME HybridCryptoAttacks COMMAND attack_suite)

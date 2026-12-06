@@ -1,5 +1,6 @@
 param(
-    [switch]$RunTests
+    [switch]$RunTests,
+    [switch]$RunAttacks
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,8 +59,18 @@ $TestSources = $CoreSources + @(
     "$RepoRoot\tests\test_crypto.cpp"
 )
 
+$AttackSources = $CoreSources + @(
+    "$RepoRoot\attacks\rsa_factorization.cpp",
+    "$RepoRoot\attacks\mitm_tamper_attack.cpp",
+    "$RepoRoot\attacks\gcm_nonce_reuse.cpp",
+    "$RepoRoot\attacks\rsa_malleability.cpp",
+    "$RepoRoot\attacks\replay_attack.cpp",
+    "$RepoRoot\attacks\attack_suite.cpp"
+)
+
 $AppExe = Join-Path $BuildDir "hybrid_messaging.exe"
 $TestExe = Join-Path $BuildDir "test_crypto.exe"
+$AttackExe = Join-Path $BuildDir "attack_suite.exe"
 
 Write-Host "Building Hybrid Cryptographic Secure Messaging application..."
 & $Compiler @CommonFlags @AppSources -o $AppExe @LinkFlags
@@ -75,12 +86,36 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+Write-Host "Building cryptographic attack simulation suite..."
+& $Compiler @CommonFlags "-I$RepoRoot\attacks" @AttackSources -o $AttackExe @LinkFlags
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Build failed for attack_suite.exe"
+    exit $LASTEXITCODE
+}
+
 Write-Host "Build succeeded!"
-Write-Host "  Application : $AppExe"
-Write-Host "  Test Runner : $TestExe"
+Write-Host "  Application  : $AppExe"
+Write-Host "  Test Runner  : $TestExe"
+Write-Host "  Attack Suite : $AttackExe"
+
+$OverallExitCode = 0
 
 if ($RunTests) {
     Write-Host ""
     & $TestExe
-    exit $LASTEXITCODE
+    if ($LASTEXITCODE -ne 0) {
+        $OverallExitCode = $LASTEXITCODE
+    }
+}
+
+if ($RunAttacks) {
+    Write-Host ""
+    & $AttackExe
+    if ($LASTEXITCODE -ne 0) {
+        $OverallExitCode = $LASTEXITCODE
+    }
+}
+
+if ($RunTests -or $RunAttacks) {
+    exit $OverallExitCode
 }
